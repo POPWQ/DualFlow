@@ -45,6 +45,187 @@ jobs:
               boolean exists(String path) = 7;
           }
           EOF
+          cat << 'EOF' > project/app/src/main/java/com/dualflow/filemanager/shizuku/ShizukuManager.kt
+          package com.dualflow.filemanager.shizuku
+
+          import android.content.pm.PackageManager
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.asStateFlow
+          import rikka.shizuku.Shizuku
+          import java.io.File
+
+          enum class ShizukuStatus {
+              NOT_RUNNING,
+              PERMISSION_REQUIRED,
+              BINDING,
+              CONNECTED
+          }
+
+          object ShizukuManager {
+              private const val REQUEST_CODE = 1001
+              private val _status = MutableStateFlow(ShizukuStatus.NOT_RUNNING)
+              val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
+
+              @Volatile
+              var fileService: IFileService? = null
+                  private set
+
+              private var isInitialized = false
+
+              private val binderReceivedListener = Shizuku.OnBinderReceivedListener { refreshStatus() }
+              private val binderDeadListener = Shizuku.OnBinderDeadListener {
+                  fileService = null
+                  _status.value = ShizukuStatus.NOT_RUNNING
+              }
+              private val permissionResultListener =
+                  Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+                      if (requestCode == REQUEST_CODE && grantResult == PackageManager.PERMISSION_GRANTED) {
+                          connectDirectShell()
+                      } else {
+                          refreshStatus()
+                      }
+                  }
+
+              fun init() {
+                  if (isInitialized) {
+                      refreshStatus()
+                      return
+                  }
+                  isInitialized = true
+                  Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+                  Shizuku.addBinderDeadListener(binderDeadListener)
+                  Shizuku.addRequestPermissionResultListener(permissionResultListener)
+                  refreshStatus()
+              }
+
+              fun refreshStatus() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          fileService = null
+                          _status.value = ShizukuStatus.NOT_RUNNING
+                          return
+                      }
+                      if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                          connectDirectShell()
+                      } else {
+                          fileService = null
+                          _status.value = ShizukuStatus.PERMISSION_REQUIRED
+                      }
+                  } catch (_: Throwable) {
+                      fileService = null
+                      _status.value = ShizukuStatus.NOT_RUNNING
+                  }
+              }
+
+              fun requestPermission() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          _status.value = ShizukuStatus.NOT_RUNNING
+                          return
+                      }
+                      if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                          connectDirectShell()
+                      } else {
+                          Shizuku.requestPermission(REQUEST_CODE)
+                      }
+                  } catch (_: Throwable) {
+                      _status.value = ShizukuStatus.NOT_RUNNING
+                  }
+              }
+
+              private fun connectDirectShell() {
+                  if (fileService == null) {
+                      fileService = ShizukuShellFileService()
+                  }
+                  _status.value = ShizukuStatus.CONNECTED
+              }
+
+              fun cleanup() {
+                  fileService = null
+              }
+          }
+
+          private class ShizukuShellFileService : IFileService.Stub() {
+              private val newProcessMethod by lazy {
+                  Shizuku::class.java.getDeclaredMethod(
+                      "newProcess",
+                      Array<String>::class.java,
+                      Array<String>::class.java,
+                      String::class.java
+                  ).apply { isAccessible = true }
+              }
+
+              private fun runCmd(vararg args: String): Pair<Int, String> {
+                  return try {
+                      val proc = newProcessMethod.invoke(null, args, null, null) as Process
+                      val out = proc.inputStream.bufferedReader().use { it.readText() }
+                      val code = proc.waitFor()
+                      code to out
+                  } catch (_: Throwable) {
+                      -1 to ""
+                  }
+              }
+
+              override fun destroy() {}
+
+              override fun listFiles(path: String?): List<String> {
+                  if (path.isNullOrBlank()) return emptyList()
+                  val script = """
+                      for f in "${'$'}1"/* "${'$'}1"/.*; do
+                          [ -e "${'$'}f" ] || continue
+                          n="${'$'}{f##*/}"
+                          [ "${'$'}n" = "." ] || [ "${'$'}n" = ".." ] && continue
+                          if [ -d "${'$'}f" ]; then d=1; s=0; else d=0; s=${'$'}(stat -c %s "${'$'}f" 2>/dev/null || echo 0); fi
+                          m=${'$'}(stat -c %Y "${'$'}f" 2>/dev/null || echo 0)
+                          printf '%s\t%s\t%s\t%s\t%s\n' "${'$'}n" "${'$'}f" "${'$'}d" "${'$'}s" "${'$'}m"
+                      done
+                  """.trimIndent()
+                  val (code, out) = runCmd("sh", "-c", script, "_", path)
+                  if (code != 0 || out.isBlank()) return emptyList()
+                  return out.lines().mapNotNull { line ->
+                      val parts = line.split("\t")
+                      if (parts.size < 5) null
+                      else {
+                          val modMs = (parts[4].toLongOrNull() ?: 0L) * 1000L
+                          "${parts[0]}\t${parts[1]}\t${parts[2]}\t${parts[3]}\t$modMs"
+                      }
+                  }
+              }
+
+              override fun copyPath(srcPath: String?, dstPath: String?): Boolean {
+                  if (srcPath.isNullOrBlank() || dstPath.isNullOrBlank()) return false
+                  return runCmd("cp", "-r", srcPath, dstPath).first == 0
+              }
+
+              override fun movePath(srcPath: String?, dstPath: String?): Boolean {
+                  if (srcPath.isNullOrBlank() || dstPath.isNullOrBlank()) return false
+                  if (runCmd("mv", srcPath, dstPath).first == 0) return true
+                  return if (copyPath(srcPath, dstPath)) deletePath(srcPath) else false
+              }
+
+              override fun deletePath(path: String?): Boolean {
+                  if (path.isNullOrBlank()) return false
+                  return runCmd("rm", "-rf", path).first == 0
+              }
+
+              override fun renamePath(srcPath: String?, newName: String?): Boolean {
+                  if (srcPath.isNullOrBlank() || newName.isNullOrBlank()) return false
+                  val parent = File(srcPath).parent ?: return false
+                  return runCmd("mv", srcPath, "$parent/$newName").first == 0
+              }
+
+              override fun createDirectory(path: String?): Boolean {
+                  if (path.isNullOrBlank()) return false
+                  return runCmd("mkdir", "-p", path).first == 0
+              }
+
+              override fun exists(path: String?): Boolean {
+                  if (path.isNullOrBlank()) return false
+                  return runCmd("test", "-e", path).first == 0
+              }
+          }
+          EOF
       - uses: actions/setup-java@v5
         with:
           java-version: '17'
