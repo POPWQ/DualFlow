@@ -7,10 +7,24 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip project
+      - name: Unzip and patch project
         run: |
           unzip -o DualFlowFileManager.zip -d project
           sed -i 's/compileSdk = 36/compileSdk = 35/g; s/targetSdk = 36/targetSdk = 35/g' project/app/build.gradle.kts
+          cat << 'EOF' > project/app/src/main/aidl/com/dualflow/filemanager/shizuku/IFileService.aidl
+          package com.dualflow.filemanager.shizuku;
+
+          interface IFileService {
+              void destroy() = 16777114;
+              List<String> listFiles(String path) = 1;
+              boolean copyPath(String srcPath, String dstPath) = 2;
+              boolean movePath(String srcPath, String dstPath) = 3;
+              boolean deletePath(String path) = 4;
+              boolean renamePath(String srcPath, String newName) = 5;
+              boolean createDirectory(String path) = 6;
+              boolean exists(String path) = 7;
+          }
+          EOF
       - uses: actions/setup-java@v5
         with:
           java-version: '17'
